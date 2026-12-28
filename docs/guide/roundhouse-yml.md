@@ -133,12 +133,14 @@ The supported subset:
 - `before` and `after`, bare or `(:each)` / `(:example)`; `after` hooks
   run inner group first, after the example whether it passed or not;
 - `it`, `specify`, `example`; an example without a block, and `xit`,
-  are pending in RSpec and are not tests here;
+  are pending in RSpec and are not tests here; a `return` that leaves
+  the example (a LocalJumpError in RSpec) is refused;
 - examples inside `each` over a literal Array or Hash of plain literals,
   one test per element, when the description is a string the loop's
   parameters complete (`it "doubles #{n}"`) or there is none. The loop
   holds only `it`, `specify` and `example`: a group, a `let` or a hook
-  inside it is refused, as is any other loop. Two examples whose names
+  inside it is refused, as is any other loop, and so is a String element
+  one example changes in place and another reads. Two examples whose names
   would be emitted alike are numbered (`works`, `works 2`);
 - `expect(x)` and `is_expected` with `to`, `not_to` and `to_not`, and the
   matchers `eq`, `eql`, `equal`, `be(x)`, `be_nil`, `be_truthy`,

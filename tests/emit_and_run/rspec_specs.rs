@@ -693,6 +693,14 @@ RSpec.describe Doubler do
     end
   end
 
+  # Ruby freezes a Hash's String keys, not its values.
+  { "key" => "value" }.each do |key, value|
+    it "keeps a String key frozen" do
+      expect([key.frozen?, value.frozen?]).to eq([true, false])
+      expect(key + value).to eq("keyvalue")
+    end
+  end
+
   %i[call].each do |name|
     example { expect(name).to eq(:call) }
   end
@@ -710,7 +718,7 @@ fn loop_app(spec: &str) -> emit_and_run::Run {
 fn a_loop_over_a_literal_runs_an_example_per_element() {
     let run = loop_app(LOOP_SPEC);
     run.assert_passes();
-    assert!(run.stdout.contains("ModelsDoublerSpec: 12 tests passed"), "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("ModelsDoublerSpec: 13 tests passed"), "{}\n{}", run.stdout, run.stderr);
 }
 
 // One element's wrong value fails that element's example alone, the

@@ -507,7 +507,7 @@ fn mutated_literal(recv: Option<Expr>, method: &str, file: &str) -> Option<Expr>
     Some(recv)
 }
 
-fn is_string_mutator(method: &str) -> bool {
+pub(super) fn is_string_mutator(method: &str) -> bool {
     matches!(
         method,
         "<<" | "concat"

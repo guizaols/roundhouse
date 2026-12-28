@@ -2272,6 +2272,8 @@ pub(super) struct LoopParam<'pr> {
     name: String,
     value: Node<'pr>,
     text: String,
+    /// A Hash's String key, which Ruby freezes.
+    frozen: bool,
 }
 
 /// The parameters of an `each` over a literal Array or Hash of plain
@@ -2357,7 +2359,11 @@ pub(super) fn literal_each<'pr>(
                 .iter()
                 .zip(row)
                 .zip(texts)
-                .map(|((name, value), text)| LoopParam { name: name.clone(), value, text })
+                .enumerate()
+                .map(|(i, ((name, value), text))| {
+                    let frozen = i == 0 && recv.as_hash_node().is_some() && value.as_string_node().is_some();
+                    LoopParam { name: name.clone(), value, text, frozen }
+                })
                 .collect()
         })
         .collect())
@@ -2375,12 +2381,41 @@ pub(super) fn loop_bindings(body: &Node<'_>, row: &[LoopParam<'_>], file: &str) 
     let mut exprs = Vec::new();
     for param in row.iter().filter(|p| reads.contains(&p.name)) {
         let name = Symbol::from(param.name.as_str());
-        exprs.push(Expr::new(
-            Span::synthetic(),
-            ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value: ingest_expr(&param.value, file)? },
-        ));
+        let mut value = ingest_expr(&param.value, file)?;
+        if param.frozen {
+            value = Expr::new(
+                value.span,
+                ExprNode::Send { recv: Some(value), method: Symbol::from("freeze"), args: Vec::new(), block: None, parenthesized: false },
+            );
+        }
+        exprs.push(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value }));
     }
     Ok(Some(exprs))
+}
+
+/// The parameter whose String one of `bodies` changes in place (`s << "x"`)
+/// and another reads: Ruby hands both the element itself, while
+/// `loop_bindings` gives each its own.
+pub(super) fn shared_mutation<'r>(bodies: &[&Node<'_>], row: &'r [LoopParam<'_>]) -> Option<&'r str> {
+    struct Mutates<'a>(&'a str, bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Mutates<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            self.1 |= super::expr::is_string_mutator(constant_id_str(&node.name()))
+                && node
+                    .receiver()
+                    .and_then(|r| r.as_local_variable_read_node())
+                    .is_some_and(|r| constant_id_str(&r.name()) == self.0);
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    row.iter()
+        .filter(|p| p.value.as_string_node().is_some() && !p.frozen)
+        .find(|p| {
+            let mut mutates = Mutates(&p.name, false);
+            bodies.iter().for_each(|b| ruby_prism::Visit::visit(&mut mutates, b));
+            mutates.1 && bodies.iter().filter(|b| local_reads(b).contains(&p.name)).count() > 1
+        })
+        .map(|p| p.name.as_str())
 }
 
 /// The method Rails' `test "name"` defines: `test_#{name.gsub(/\s+/, "_")}`.

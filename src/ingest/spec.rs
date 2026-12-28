@@ -49,7 +49,7 @@
 //!   matchers, `and_return` / `and_raise` / `and_yield`, `receive_messages`,
 //!   `*_any_instance_of`, `double` / `instance_double` as `stub`).
 
-use crate::det::{HashMap, HashSet};
+use crate::det::HashMap;
 
 use ruby_prism::Node;
 
@@ -64,7 +64,7 @@ use crate::{ClassId, Symbol};
 
 use super::expr::ingest_expr;
 use super::library_class::ingest_library_method;
-use super::test::{literal_each, loop_bindings, test_name, LoopParam};
+use super::test::{literal_each, loop_bindings, shared_mutation, test_name, LoopParam};
 use super::util::{constant_id_str, constant_path_of, flatten_statements, node_span};
 use super::{IngestError, IngestResult};
 
@@ -510,6 +510,7 @@ impl Reader<'_> {
         };
         let stmts = block.body().map(flatten_statements).unwrap_or_default();
         for row in &rows {
+            let first = examples.len();
             for stmt in &stmts {
                 let Some(item) = stmt.as_call_node().filter(|c| {
                     c.receiver().is_none() && matches!(constant_id_str(&c.name()), "it" | "specify" | "example")
@@ -519,6 +520,17 @@ impl Reader<'_> {
                 };
                 let Some((desc, body)) = self.example(&item, row)? else { return Ok(false) };
                 examples.push((desc, item.as_node(), body));
+            }
+            let bodies: Vec<&Node<'_>> = examples[first..]
+                .iter()
+                .filter_map(|(_, _, body)| match body {
+                    ExampleBody::Body(body, _) => Some(body),
+                    _ => None,
+                })
+                .collect();
+            if let Some(name) = shared_mutation(&bodies, row) {
+                self.refuse(&node, &format!("a loop's String `{name}` that one example changes and another reads"))?;
+                return Ok(false);
             }
         }
         Ok(true)
@@ -748,13 +760,19 @@ impl Reader<'_> {
         }
 
         let mut tests = Vec::new();
-        let mut seen: HashSet<String> = HashSet::default();
+        // Each method name taken, with the last number tried after it.
+        let mut taken: HashMap<String, usize> = HashMap::default();
         for (desc, node, body) in examples {
             let body = match body {
                 ExampleBody::Pending => continue,
                 ExampleBody::Empty => nil(node_span(&node, self.file)),
                 ExampleBody::Body(body, mut bindings) => {
                     let body = ingest_expr(&body, self.file)?;
+                    // LocalJumpError in RSpec; the emitted `def` would end there and pass.
+                    if jumps_in(&body, true) {
+                        self.refuse(&node, "`return` in an example")?;
+                        continue;
+                    }
                     if bindings.is_empty() {
                         body
                     } else {
@@ -773,11 +791,16 @@ impl Reader<'_> {
             // Numbered until the emitted method name is free: `"adds +"` and `"adds -"` are both `test_adds`
             // there, and the second `def` would replace the first.
             let mut name = desc.clone();
-            let mut count = 1;
-            while !seen.insert(sanitize_test_name(&name)) {
+            let base = sanitize_test_name(&desc);
+            let mut method = base.clone();
+            let mut count = taken.get(&base).copied().unwrap_or(1);
+            while taken.contains_key(&method) {
                 count += 1;
                 name = format!("{desc} {count}");
+                method = sanitize_test_name(&name);
             }
+            taken.insert(method, 1);
+            taken.insert(base, count);
             tests.push(Test { name, body });
         }
         if tests.is_empty() {
@@ -2157,13 +2180,14 @@ fn jumps(expr: &Expr) -> bool {
 
 /// `nested`: inside a block given to a call in the body. That block owns
 /// its `next` and `break`, but a `return` in it still leaves the example,
-/// which RSpec reports as a LocalJumpError. A lambda literal owns its
-/// `return` as well.
+/// which RSpec reports as a LocalJumpError. A lambda (`-> { }` or
+/// `lambda { }`) owns its `return` as well.
 fn jumps_in(expr: &Expr, nested: bool) -> bool {
     match &*expr.node {
         ExprNode::Return { .. } => return true,
         ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry if !nested => return true,
         ExprNode::Lambda { .. } => return false,
+        ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "lambda" => return false,
         // A loop owns its `next` and `break`; a `return` in it still leaves the example.
         ExprNode::While { cond, body, .. } => return jumps_in(cond, nested) || jumps_in(body, true),
         _ => {}
@@ -2653,6 +2677,18 @@ end
         assert_eq!(names, ["works", "works 2"]);
     }
 
+    // `return` leaves the example, a LocalJumpError in RSpec, in a loop or
+    // not; a lambda owns its own.
+    #[test]
+    fn a_return_that_leaves_the_example_is_refused() {
+        for body in ["return", "return if ready?", "[1].each { return }", "proc { return }.call"] {
+            assert!(refused(body).contains("`return` in an example"), "{body}");
+        }
+        for body in ["-> { return 5 }.call", "f = lambda { return 5 }\n    f.call", "next"] {
+            ingest(&example(body));
+        }
+    }
+
     // Names the emit would give one method (`test_adds`) are numbered
     // apart too, past a description that already ends in the number.
     #[test]
@@ -2661,6 +2697,10 @@ end
         let tms = ingest(src);
         let names: Vec<&str> = tms[0].tests.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["adds +", "adds 2", "adds - 3"]);
+        let src = format!("describe Article do\n{}end\n", "  it(\"works\") { }\n  it(\"works 2\") { }\n".repeat(2));
+        let tms = ingest(&src);
+        let names: Vec<&str> = tms[0].tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["works", "works 2", "works 3", "works 2 2"]);
     }
 
     fn loop_example_names(shape: &str) -> IngestResult<Vec<String>> {
@@ -2682,6 +2722,9 @@ end
             // RSpec runs both; so does a loop whose description names no element.
             ("[1, 2].each { |n| it(\"works\") { expect(n).to eq(n) } }", vec!["works", "works 2"]),
             ("[1, 2].each { |n| it { expect(n).to eq(n) } }", vec!["example at line 2", "example at line 2 2"]),
+            // Its own String, changed by the one example that reads it; read by both, changed by neither.
+            ("%w[a].each { |s| it(\"x\") { s << \"b\" }\n it(\"y\") { } }", vec!["x", "y"]),
+            ("%w[a].each { |s| it(\"x\") { s + \"b\" }\n it(\"y\") { s.upcase } }", vec!["x", "y"]),
             // Pending in RSpec: no test.
             ("[1, 2].each { |n| it \"later #{n}\" }", vec![]),
         ] {
@@ -2699,6 +2742,9 @@ end
             ("{ a: 1, a: 2 }.each { |k, v| it(\"#{v}\") { } }", "repeats a key"),
             ("[1, 2].each { |n| it(\"#{n + 1}\") { } }", "one description string"),
             ("[1, 2].each { |n| it(\"#{n}\") { n += 1 } }", "more than read the parameters"),
+            ("[1].each { |n| it(\"#{n}\") { return if n == 1 } }", "`return` in an example"),
+            // RSpec hands both examples one String.
+            ("%w[a].each { |s| it(\"x\") { s << \"b\" }\n it(\"y\") { expect(s).to eq(\"a\") } }", "String `s` that one example changes"),
             ("[1, 2].each { |n| let(:x) { n } }", "`let(:x) { n }` in a loop"),
             ("[1, 2].each { |n| context(\"with #{n}\") { it(\"x\") { } } }", "in a loop in an example group"),
             ("[1, 2].each { |n| [3].each { |m| it(\"#{m}\") { } } }", "in a loop in an example group"),
