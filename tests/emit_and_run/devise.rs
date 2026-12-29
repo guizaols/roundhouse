@@ -838,6 +838,11 @@ fn devise_5_password_length_is_fixed_only_where_nothing_sets_it_after_boot() {
     for (file, text) in [
         ("app/controllers/limits_controller.rb", "class LimitsController < ApplicationController\n  def update\n    User.password_length = 10..20\n    head :ok\n  end\nend\n"),
         ("app/models/user.rb", "class User < ApplicationRecord\n  devise :database_authenticatable, :validatable\n\n  def self.relax!\n    @password_length = 1..200\n  end\nend\n"),
+        ("app/controllers/limits_controller.rb", "class LimitsController < ApplicationController\n  def update\n    User.password_length &&= 10..20\n    head :ok\n  end\nend\n"),
+        ("app/controllers/limits_controller.rb", "class LimitsController < ApplicationController\n  def update\n    User.password_length, @old = 10..20, 1\n    head :ok\n  end\nend\n"),
+        ("app/models/user.rb", "class User < ApplicationRecord\n  devise :database_authenticatable, :validatable\n  @@range = 6..128\n\n  def self.password_length\n    @@range\n  end\n\n  def self.set_range(range)\n    @@range = range\n  end\nend\n"),
+        ("app/models/user.rb", "class User < ApplicationRecord\n  RANGES = [6..128]\n  devise :database_authenticatable, :validatable\n\n  def self.password_length\n    RANGES.first\n  end\nend\n"),
+        ("config/initializers/limits.rb", "Warden::Manager.after_set_user do |user, auth, opts|\n  User.password_length = 10..20\nend\n"),
     ] {
         let changed = app_on_devise_5(":database_authenticatable, :validatable", VALIDATABLE_ROUTES).write(file, text);
         let (tree, errors) = changed.emit(BuildTarget::Ruby);

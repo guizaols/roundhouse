@@ -526,6 +526,8 @@ struct Eval<'a> {
     class_body: Vec<Expr>,
     /// The variables read since it was last cleared (`fold_class_reads`), without their `@`s.
     read: HashSet<String>,
+    /// A method was asked of an object that can change in place.
+    asked_mutable: bool,
     /// The program's files, to ask what may write a value after boot.
     sources: &'a [crate::span::SourceFile],
     index: std::rc::Rc<EvalIndex<'a>>,
@@ -573,7 +575,7 @@ impl<'a> Eval<'a> {
             .flat_map(|m| index.by_class.get(m.0.as_str()).into_iter().flatten())
             .flat_map(|&ci| app.library_classes[ci].methods().map(|d| d.name.as_str().to_string()))
             .collect();
-        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), read: HashSet::default(), sources: &[], index }
+        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), read: HashSet::default(), asked_mutable: false, sources: &[], index }
     }
 
     fn classes_named(&self, name: &str) -> impl DoubleEndedIterator<Item = &'a LibraryClass> + '_ {
@@ -1236,6 +1238,7 @@ impl<'a> Eval<'a> {
 
     /// A call whose receiver and arguments are values; `recv` is the receiver as written, when an in-place change writes back through it.
     fn dispatch(&mut self, recv: Option<&Expr>, this: Val, method: &str, mut argv: Vec<Val>, blk: Option<Val>, frame: &mut Frame) -> Res<Val> {
+        self.asked_mutable |= matches!(this, Val::Array(_) | Val::Hash(_) | Val::Str(_) | Val::Obj(_));
         if let Val::Merger { target, options } = &this {
             match argv.last_mut() {
                 Some(Val::Hash(last)) => *last = deep_merge(options, last),
@@ -1927,8 +1930,8 @@ impl<'a> Eval<'a> {
             ("nil?", _, []) => Ok(Val::Bool(matches!(this, Val::Nil))),
             ("!", _, []) => Ok(Val::Bool(!this.truthy()?)),
             ("min" | "max", Val::Range(lo, hi, exclusive), []) => {
-                let last = if *exclusive { hi - 1 } else { *hi };
-                Ok(if last < *lo { Val::Nil } else { Val::Int(if method == "min" { *lo } else { last }) })
+                let last = if *exclusive { hi.saturating_sub(1) } else { *hi };
+                Ok(if last < *lo || (*exclusive && lo == hi) { Val::Nil } else { Val::Int(if method == "min" { *lo } else { last }) })
             }
             ("first", Val::Array(items), []) => Ok(items.first().cloned().unwrap_or(Val::Nil)),
             ("name", Val::Class(c), []) => Ok(Val::Str(c.clone())),
@@ -2867,22 +2870,35 @@ impl<'a> Eval<'a> {
             return Err("a bound asked of the record".into());
         }
         self.read.clear();
+        self.asked_mutable = false;
         self.passed_over = false;
         let bound = self.call_proc(&block, Vec::new(), frame)?;
         if self.passed_over || !matches!(bound, Val::Int(_)) {
             return Err("a bound that is not one Integer".into());
         }
+        // `RANGES.first`: an element replaced in place is a change no write of a name shows.
+        if self.asked_mutable {
+            return Err("a bound read out of an object that may change in place".into());
+        }
         let changed = |name: &String| {
-            let ivar = Symbol::from(name.as_str());
+            let (ivar, cvar) = (Symbol::from(name.as_str()), format!("@@{name}"));
+            let writes = |target: &LValue| match target {
+                LValue::Ivar { name } => *name == ivar,
+                LValue::Var { name, .. } => name.as_str() == cvar,
+                _ => false,
+            };
             let assigns = |m: &MethodDef| {
                 let mut hit = false;
-                visit(&m.body, &mut |e| hit |= matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name }, .. } | ExprNode::OpAssign { target: LValue::Ivar { name }, .. } if *name == ivar));
+                visit(&m.body, &mut |e| hit |= match &*e.node {
+                    ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+                    ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes),
+                    _ => false,
+                });
                 // Not the setter itself: only a call of it writes.
                 hit && m.name.as_str().strip_suffix('=') != Some(name.as_str())
             };
             self.classes.iter().flat_map(|c| c.methods()).chain(self.models.iter().flat_map(|m| m.methods())).any(assigns)
-                // Not an initializer's write (`config.password_length = 8..72`): it ran before the bound was read.
-                || self.sources.iter().filter(|s| !s.path.contains("config/initializers/")).any(|s| super::class_macros::writes_through(&s.text, &[name], &format!("@@{name}"), &|_| false))
+                || self.sources.iter().any(|s| sets_after_boot(s, name))
         };
         if self.read.iter().any(changed) {
             return Err("a bound the program changes after boot".into());
@@ -3788,6 +3804,85 @@ fn val_kind(v: &Val) -> &'static str {
         Val::Defaulted { .. } => "a Hash with a default",
         _ => "a value",
     }
+}
+
+/// Whether `source` calls the setter of `name` in any spelling, or names it for a reflective write (`send(:name=, v)`,
+/// `class_variable_set(:@@name, v)`). Not an initializer's own statement (`config.password_length = 8..72`, there or in a
+/// `setup` block): it ran before a bound is read. What it registers for later (a block, a method) did not.
+fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
+    use ruby_prism::Visit;
+    struct Setters<'a> {
+        name: &'a str,
+        booting: bool,
+        found: bool,
+    }
+    impl Setters<'_> {
+        fn later(&mut self, visit: impl FnOnce(&mut Self)) {
+            let was = std::mem::replace(&mut self.booting, false);
+            visit(self);
+            self.booting = was;
+        }
+        fn attribute(&mut self, read: &[u8]) {
+            self.found |= !self.booting && read == self.name.as_bytes();
+        }
+        fn named(&mut self, text: &[u8]) {
+            let bare = text.strip_suffix(b"=").or_else(|| text.strip_prefix(b"@@")).or_else(|| text.strip_prefix(b"@"));
+            self.found |= !self.booting && bare == Some(self.name.as_bytes());
+        }
+    }
+    impl<'pr> Visit<'pr> for Setters<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if let Some(read) = node.name().as_slice().strip_suffix(b"=") {
+                self.attribute(read);
+            }
+            if matches!(node.name().as_slice(), b"setup" | b"configure") {
+                return ruby_prism::visit_call_node(self, node);
+            }
+            if let Some(receiver) = node.receiver() {
+                self.visit(&receiver);
+            }
+            if let Some(arguments) = node.arguments() {
+                self.visit_arguments_node(&arguments);
+            }
+            if let Some(block) = node.block() {
+                self.later(|s| s.visit(&block));
+            }
+        }
+        fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+            self.attribute(node.name().as_slice().strip_suffix(b"=").unwrap_or_default());
+            ruby_prism::visit_call_target_node(self, node);
+        }
+        fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+            self.attribute(node.read_name().as_slice());
+            ruby_prism::visit_call_or_write_node(self, node);
+        }
+        fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+            self.attribute(node.read_name().as_slice());
+            ruby_prism::visit_call_and_write_node(self, node);
+        }
+        fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+            self.attribute(node.read_name().as_slice());
+            ruby_prism::visit_call_operator_write_node(self, node);
+        }
+        fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
+            self.named(node.unescaped());
+        }
+        fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+            self.named(node.unescaped());
+        }
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.later(|s| ruby_prism::visit_def_node(s, node));
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            self.later(|s| ruby_prism::visit_lambda_node(s, node));
+        }
+    }
+    if !source.text.contains(name) {
+        return false;
+    }
+    let mut setters = Setters { name, booting: source.path.contains("config/initializers/"), found: false };
+    setters.visit(&ruby_prism::parse(source.text.as_bytes()).node());
+    setters.found
 }
 
 /// The routes a gem's routing method draws (`use_doorkeeper do … end`), run with the mapper as the

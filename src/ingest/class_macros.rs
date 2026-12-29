@@ -1370,7 +1370,7 @@ fn mentions_scan(name: &str, sources: &[SourceFile]) -> usize {
 
 /// Whether `text` calls one of `setters` (`Owner.name = v`, `send(:name=, v)`)
 /// or sets the variable reflectively. Over-matching only keeps a value unfolded.
-pub(super) fn writes_through(text: &str, setters: &[&str], cvar: &str, dead: &dyn Fn(usize) -> bool) -> bool {
+fn writes_through(text: &str, setters: &[&str], cvar: &str, dead: &dyn Fn(usize) -> bool) -> bool {
     for setter in setters {
         for (at, _) in text.match_indices(setter) {
             if dead(at) {
