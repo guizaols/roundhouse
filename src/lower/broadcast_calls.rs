@@ -35,9 +35,9 @@ use super::model_to_library::broadcasts::{
     rewrite_channel_broadcast_calls, rewrite_rails_broadcast_calls,
 };
 
-pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: crate::project::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
+pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
     // Not CRuby or JRuby: the overlay's `Turbo::Broadcastable` answers every form there.
-    let left = if target == crate::project::BuildTarget::Spinel { records::apply(app) } else { Vec::new() };
+    let left = if target == crate::build_target::BuildTarget::Spinel { records::apply(app) } else { Vec::new() };
     // The rewrite reads the owner while its methods are being replaced,
     // so it works from a snapshot. Models are small and this runs once.
     let owners: Vec<Model> = app.models.clone();
